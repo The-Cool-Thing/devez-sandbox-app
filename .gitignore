@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+
+# JetBrains IDE
+.idea/
+
+# Node
+node_modules/
+dist/
+
+# Local test output
+out.json
