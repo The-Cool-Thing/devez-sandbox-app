@@ -30,20 +30,25 @@ npm test
 
 ## Deploy
 
-Manual for now (CI coming next):
+**Automatic.** Every push to `main` that changes `functions/` runs [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml):
+
+1. Logs in to AWS with GitHub OIDC (repo variable `AWS_DEPLOY_ROLE_ARN`). No AWS keys stored in GitHub
+2. Builds the arm64 image on a native arm64 runner, tagged with the commit ID
+3. Pushes it to ECR `sandbox/dev/hello`
+4. Updates the Lambda to that exact image (by digest) and publishes a new version
+5. Moves the `live` alias to the new version. This is when it goes live
+6. Calls the API and fails the run if it doesn't return 200
+
+You can also run it by hand: Actions tab → Deploy → Run workflow.
+
+Only one deploy runs at a time. Re-running for the same commit reuses the existing image.
+
+**Rollback:** point `live` back at the previous version:
 
 ```bash
-cd functions/hello
-REPO=913039436764.dkr.ecr.ap-south-1.amazonaws.com/sandbox/dev/hello
-TAG=$(git rev-parse --short HEAD)
-
-aws ecr get-login-password --region ap-south-1 --profile devez-sandbox \
-  | docker login --username AWS --password-stdin 913039436764.dkr.ecr.ap-south-1.amazonaws.com
-docker build --platform linux/arm64 --provenance=false -t $REPO:$TAG .
-docker push $REPO:$TAG
+aws lambda update-alias --function-name sandbox-dev-hello --name live \
+  --function-version <previous-version> --profile devez-sandbox
 ```
-
-Then point the Lambda at the new image and move the `live` alias. CI will do all of this on push.
 
 ## Adding a function
 

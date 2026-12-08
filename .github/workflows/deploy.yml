@@ -1,0 +1,128 @@
+# Deploys functions/hello to the sandbox dev Lambda on every push to main.
+#
+# Flow: log in to AWS (OIDC, no stored keys) → build arm64 image → push to ECR
+#       → update Lambda + publish version → move `live` alias → smoke test.
+#
+# Needs repo variable AWS_DEPLOY_ROLE_ARN (from `tofu output ci_role_arn` in devez-sandbox-infra).
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "functions/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch: # "Run workflow" button in the Actions tab
+
+permissions:
+  id-token: write # lets the job ask GitHub for a signed identity token (OIDC)
+  contents: read
+
+# One deploy at a time. A second push waits instead of clashing.
+concurrency:
+  group: deploy-sandbox-dev
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  APP: sandbox
+  ENV: dev
+  FUNCTION: hello
+  API_URL: https://y727p57cqi.execute-api.ap-south-1.amazonaws.com/dev
+  SMOKE_PATH: /hello
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04-arm # native arm64, same as Lambda. No emulation.
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Make sure AWS CLI is installed
+        run: |
+          if ! command -v aws >/dev/null; then
+            curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip" -o awscliv2.zip
+            unzip -q awscliv2.zip && sudo ./aws/install
+          fi
+          aws --version
+
+      - name: Log in to AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        id: image
+        working-directory: functions/${{ env.FUNCTION }}
+        run: |
+          REPO_NAME="$APP/$ENV/$FUNCTION"
+          REPO="${{ steps.ecr.outputs.registry }}/$REPO_NAME"
+          TAG="${GITHUB_SHA::7}"
+
+          # Tags are immutable. If this commit was already built (e.g. a re-run), reuse it.
+          if aws ecr describe-images --repository-name "$REPO_NAME" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "Image $TAG already in ECR, skipping build."
+          else
+            docker build --platform linux/arm64 --provenance=false -t "$REPO:$TAG" .
+            docker push "$REPO:$TAG"
+          fi
+
+          DIGEST=$(aws ecr describe-images --repository-name "$REPO_NAME" --image-ids imageTag="$TAG" \
+            --query 'imageDetails[0].imageDigest' --output text)
+          echo "uri=$REPO@$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Update Lambda and publish a version
+        id: lambda
+        run: |
+          FN="$APP-$ENV-$FUNCTION"
+          VERSION=$(aws lambda update-function-code \
+            --function-name "$FN" \
+            --image-uri "${{ steps.image.outputs.uri }}" \
+            --publish \
+            --query Version --output text)
+
+          # Wait until the new version is fully ready before sending traffic to it.
+          aws lambda wait published-version-active --function-name "$FN" --qualifier "$VERSION"
+
+          echo "Published version $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Move live alias (this is the moment it goes live)
+        run: |
+          aws lambda update-alias \
+            --function-name "$APP-$ENV-$FUNCTION" \
+            --name live \
+            --function-version "${{ steps.lambda.outputs.version }}" >/dev/null
+
+      - name: Smoke test
+        run: |
+          for i in 1 2 3 4 5; do
+            CODE=$(curl -s -o /tmp/body -w '%{http_code}' "$API_URL$SMOKE_PATH")
+            if [ "$CODE" = "200" ]; then
+              echo "OK: HTTP 200"; cat /tmp/body; exit 0
+            fi
+            echo "Attempt $i: HTTP $CODE, retrying..."; sleep 3
+          done
+          echo "Smoke test failed: HTTP $CODE"; cat /tmp/body; exit 1
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Deploy: $APP-$ENV-$FUNCTION"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Commit | \`${GITHUB_SHA::7}\` |"
+            echo "| Image | \`${{ steps.image.outputs.uri }}\` |"
+            echo "| Lambda version | \`${{ steps.lambda.outputs.version }}\` |"
+            echo "| URL | $API_URL$SMOKE_PATH |"
+          } >> "$GITHUB_STEP_SUMMARY"
