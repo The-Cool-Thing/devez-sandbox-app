@@ -12,7 +12,7 @@ export const handler = async (
     statusCode: 200,
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      message: "hello from devEZ",
+      message: "hello from devEZ - deployed by CI",
       method: event.httpMethod,
       path: event.path,
       requestId: context.awsRequestId,
