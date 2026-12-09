@@ -32,16 +32,20 @@ npm test
 
 **Automatic.** Every push to `main` that changes `functions/` runs [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml):
 
-1. Logs in to AWS with GitHub OIDC (repo variable `AWS_DEPLOY_ROLE_ARN`). No AWS keys stored in GitHub
-2. Builds the arm64 image on a native arm64 runner, tagged with the commit ID
-3. Pushes it to ECR `sandbox/dev/hello`
-4. Updates the Lambda to that exact image (by digest) and publishes a new version
-5. Moves the `live` alias to the new version. This is when it goes live
-6. Calls the API and fails the run if it doesn't return 200
+1. **Detect:** finds which function folders changed in this push. A manual run, or a change to the workflow itself, deploys all of them
+2. **Deploy, one parallel job per function:**
+   - log in to AWS with GitHub OIDC (repo variable `AWS_DEPLOY_ROLE_ARN`). No AWS keys stored in GitHub
+   - check the Lambda exists. If not, the job fails with "add it to devez.yaml in the infra repo first"
+   - build the arm64 image on a native arm64 runner, tagged with the commit ID, and push it to ECR
+   - update the Lambda to that exact image (by digest) and publish a new version
+   - move the `live` alias to it. This is when it goes live
+   - verify `live` points at the new version and it's Active
 
-You can also run it by hand: Actions tab → Deploy → Run workflow.
+Naming convention that ties it together: `functions/<fn>` → ECR `sandbox/dev/<fn>` → Lambda `sandbox-dev-<fn>`.
 
-Only one deploy runs at a time. Re-running for the same commit reuses the existing image.
+You can also run it by hand: Actions tab → Deploy → Run workflow (deploys all functions).
+
+Only one deploy run at a time. One function failing doesn't stop the others. Re-running for the same commit reuses the existing image.
 
 **Rollback:** point `live` back at the previous version:
 

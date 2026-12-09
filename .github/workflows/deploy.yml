@@ -1,7 +1,12 @@
-# Deploys functions/hello to the sandbox dev Lambda on every push to main.
+# Deploys every changed function under functions/ to the sandbox dev Lambdas.
 #
-# Flow: log in to AWS (OIDC, no stored keys) → build arm64 image → push to ECR
-#       → update Lambda + publish version → move `live` alias → smoke test.
+# Job 1 (detect): which function folders changed in this push? Manual runs deploy all.
+# Job 2 (deploy): one parallel job per function:
+#   log in to AWS (OIDC, no stored keys) → build arm64 image → push to ECR
+#   → update Lambda + publish version → move `live` alias → verify.
+#
+# Conventions (from devez-modules):
+#   folder functions/<fn>  →  ECR repo <app>/<env>/<fn>  →  Lambda <app>-<env>-<fn>
 #
 # Needs repo variable AWS_DEPLOY_ROLE_ARN (from `tofu output ci_role_arn` in devez-sandbox-infra).
 
@@ -13,13 +18,13 @@ on:
     paths:
       - "functions/**"
       - ".github/workflows/deploy.yml"
-  workflow_dispatch: # "Run workflow" button in the Actions tab
+  workflow_dispatch: # "Run workflow" button in the Actions tab: deploys all functions
 
 permissions:
-  id-token: write # lets the job ask GitHub for a signed identity token (OIDC)
+  id-token: write # lets jobs ask GitHub for a signed identity token (OIDC)
   contents: read
 
-# One deploy at a time. A second push waits instead of clashing.
+# One deploy run at a time. A second push waits instead of clashing.
 concurrency:
   group: deploy-sandbox-dev
   cancel-in-progress: false
@@ -28,18 +33,75 @@ env:
   AWS_REGION: ap-south-1
   APP: sandbox
   ENV: dev
-  FUNCTION: hello
-  API_URL: https://y727p57cqi.execute-api.ap-south-1.amazonaws.com/dev
-  SMOKE_PATH: /hello
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # Which functions to deploy?
+  # ---------------------------------------------------------------------------
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      functions: ${{ steps.list.outputs.functions }}
+      any: ${{ steps.list.outputs.any }}
+
+    steps:
+      - name: Check out code (full history, to compare with the previous push)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: List functions to deploy
+        id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          ALL=$(find functions -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+
+          # Deploy everything on: manual run, first push of a branch, or a change to this workflow.
+          if [ "$EVENT" = "workflow_dispatch" ] \
+             || [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$BEFORE" 2>/dev/null \
+             || git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -q '^.github/workflows/deploy.yml$'; then
+            FNS="$ALL"
+            echo "Deploying all functions."
+          else
+            # Only folders that changed AND still exist (a deleted function is skipped).
+            CHANGED=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" -- functions/ | cut -d/ -f2 | sort -u)
+            FNS=$(comm -12 <(echo "$CHANGED") <(echo "$ALL"))
+            echo "Deploying changed functions only."
+          fi
+
+          JSON=$(printf '%s\n' $FNS | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "Functions: $JSON"
+          echo "functions=$JSON" >> "$GITHUB_OUTPUT"
+          [ "$JSON" = "[]" ] && echo "any=false" >> "$GITHUB_OUTPUT" || echo "any=true" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Deploy each function, in parallel.
+  # ---------------------------------------------------------------------------
   deploy:
+    needs: detect
+    if: needs.detect.outputs.any == 'true'
     runs-on: ubuntu-24.04-arm # native arm64, same as Lambda. No emulation.
     timeout-minutes: 15
 
+    strategy:
+      fail-fast: false # one broken function doesn't stop the others
+      matrix:
+        function: ${{ fromJSON(needs.detect.outputs.functions) }}
+
+    env:
+      FUNCTION: ${{ matrix.function }}
+      FN_NAME: sandbox-dev-${{ matrix.function }}       # Lambda name: <app>-<env>-<fn>
+      REPO_NAME: sandbox/dev/${{ matrix.function }}     # ECR repo:    <app>/<env>/<fn>
+
+    name: deploy (${{ matrix.function }})
+
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Make sure AWS CLI is installed
         run: |
@@ -50,20 +112,29 @@ jobs:
           aws --version
 
       - name: Log in to AWS (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6.2.3
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: Check the function is set up in the infra repo
+        run: |
+          if ! aws lambda get-function --function-name "$FN_NAME" >/dev/null 2>&1; then
+            echo "::error::Lambda $FN_NAME doesn't exist yet. Add '$FUNCTION' to devez.yaml in devez-sandbox-infra and run tofu apply first."
+            exit 1
+          fi
+
       - name: Log in to ECR
         id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
+        run: |
+          REGISTRY="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
 
       - name: Build and push image
         id: image
-        working-directory: functions/${{ env.FUNCTION }}
+        working-directory: functions/${{ matrix.function }}
         run: |
-          REPO_NAME="$APP/$ENV/$FUNCTION"
           REPO="${{ steps.ecr.outputs.registry }}/$REPO_NAME"
           TAG="${GITHUB_SHA::7}"
 
@@ -78,20 +149,18 @@ jobs:
           DIGEST=$(aws ecr describe-images --repository-name "$REPO_NAME" --image-ids imageTag="$TAG" \
             --query 'imageDetails[0].imageDigest' --output text)
           echo "uri=$REPO@$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Update Lambda and publish a version
         id: lambda
         run: |
-          FN="$APP-$ENV-$FUNCTION"
           VERSION=$(aws lambda update-function-code \
-            --function-name "$FN" \
+            --function-name "$FN_NAME" \
             --image-uri "${{ steps.image.outputs.uri }}" \
             --publish \
             --query Version --output text)
 
           # Wait until the new version is fully ready before sending traffic to it.
-          aws lambda wait published-version-active --function-name "$FN" --qualifier "$VERSION"
+          aws lambda wait published-version-active --function-name "$FN_NAME" --qualifier "$VERSION"
 
           echo "Published version $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -99,30 +168,28 @@ jobs:
       - name: Move live alias (this is the moment it goes live)
         run: |
           aws lambda update-alias \
-            --function-name "$APP-$ENV-$FUNCTION" \
+            --function-name "$FN_NAME" \
             --name live \
             --function-version "${{ steps.lambda.outputs.version }}" >/dev/null
 
-      - name: Smoke test
+      - name: Verify live points to the new, active version
         run: |
-          for i in 1 2 3 4 5; do
-            CODE=$(curl -s -o /tmp/body -w '%{http_code}' "$API_URL$SMOKE_PATH")
-            if [ "$CODE" = "200" ]; then
-              echo "OK: HTTP 200"; cat /tmp/body; exit 0
-            fi
-            echo "Attempt $i: HTTP $CODE, retrying..."; sleep 3
-          done
-          echo "Smoke test failed: HTTP $CODE"; cat /tmp/body; exit 1
+          LIVE=$(aws lambda get-alias --function-name "$FN_NAME" --name live --query FunctionVersion --output text)
+          STATE=$(aws lambda get-function-configuration --function-name "$FN_NAME" --qualifier live --query State --output text)
+          echo "live -> v$LIVE ($STATE)"
+          if [ "$LIVE" != "${{ steps.lambda.outputs.version }}" ] || [ "$STATE" != "Active" ]; then
+            echo "::error::live is v$LIVE ($STATE), expected v${{ steps.lambda.outputs.version }} (Active)"
+            exit 1
+          fi
 
       - name: Summary
         if: always()
         run: |
           {
-            echo "### Deploy: $APP-$ENV-$FUNCTION"
+            echo "### Deploy: $FN_NAME"
             echo "| | |"
             echo "|---|---|"
             echo "| Commit | \`${GITHUB_SHA::7}\` |"
             echo "| Image | \`${{ steps.image.outputs.uri }}\` |"
             echo "| Lambda version | \`${{ steps.lambda.outputs.version }}\` |"
-            echo "| URL | $API_URL$SMOKE_PATH |"
           } >> "$GITHUB_STEP_SUMMARY"
